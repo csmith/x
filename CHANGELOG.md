@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fix `gio.RasteriseSVG` and `gio.Icons` filling `fill-rule="evenodd"` shapes solid
+
 ## v0.0.6 - 2026-11-29
 
 - Limit how often callers without a valid token can make `oidc` token verification contact the provider

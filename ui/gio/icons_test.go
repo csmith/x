@@ -206,3 +206,75 @@ func inkRun(img image.Image, y int) float64 {
 func alpha(img image.Image, x, y int) uint16 {
 	return color.NRGBA64Model.Convert(img.At(x, y)).(color.NRGBA64).A
 }
+
+func TestRasteriseSVG_FillRule(t *testing.T) {
+	// A square with a smaller square inside it, both drawn the same way round,
+	// so only the even-odd rule cuts the inner one out.
+	const square = `M2 2h20v20h-20z M8 8h8v8h-8z`
+	tests := []struct {
+		name  string
+		svg   string
+		holed bool
+	}{
+		{
+			"default",
+			`<path d="` + square + `"/>`,
+			false,
+		},
+		{
+			"attribute",
+			`<path fill-rule="evenodd" d="` + square + `"/>`,
+			true,
+		},
+		{
+			"style",
+			`<path style="fill: red; fill-rule: evenodd" d="` + square + `"/>`,
+			true,
+		},
+		{
+			"group",
+			`<g fill-rule="evenodd"><path d="` + square + `"/></g>`,
+			true,
+		},
+		{
+			"nonzero",
+			`<path fill-rule="nonzero" d="` + square + `"/>`,
+			false,
+		},
+		{
+			"nonzero in evenodd group",
+			`<g fill-rule="evenodd"><path fill-rule="nonzero" d="` + square + `"/></g>`,
+			false,
+		},
+		{
+			"after evenodd sibling",
+			`<path fill-rule="evenodd" d="M0 0h1v1h-1z"/><path d="` + square + `"/>`,
+			false,
+		},
+	}
+	for _, tt := range tests {
+		img, err := RasteriseSVG(
+			strings.NewReader(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">`+tt.svg+`</svg>`),
+			24,
+		)
+		require.NoError(t, err, tt.name)
+		assert.Equal(t, uint16(0xffff), alpha(img, 4, 4), tt.name)
+		if tt.holed {
+			assert.Zero(t, alpha(img, 12, 12), tt.name)
+		} else {
+			assert.Equal(t, uint16(0xffff), alpha(img, 12, 12), tt.name)
+		}
+	}
+
+	img, err := RasteriseSVG(
+		strings.NewReader(
+			`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill-rule="evenodd"><path d="`+square+
+				`"/></svg>`,
+		),
+		48,
+	)
+	require.NoError(t, err)
+	assert.Equal(t, uint16(0xffff), alpha(img, 8, 8))
+	assert.Zero(t, alpha(img, 24, 24))
+	assert.Zero(t, alpha(img, 0, 0))
+}

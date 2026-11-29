@@ -134,8 +134,9 @@ func solidSquare(size int, col color.NRGBA) image.Image {
 // paths, basic shapes, groups, transforms, solid colours, linear and radial
 // gradients, opacity, dashes, caps and joins, and simple CSS classes. Some of
 // their faults are worked around: stroke widths and dashes are scaled with the
-// drawing, a rect with only one of rx or ry uses it for both, and scale() with
-// one argument scales both axes. These still come out wrong:
+// drawing, a rect with only one of rx or ry uses it for both, scale() with
+// one argument scales both axes, and fill-rule is honoured. These still come
+// out wrong:
 //   - clip-path and mask are ignored, so clipped content is drawn in full, and
 //     a clipPath outside defs is drawn as ordinary content
 //   - display="none" and visibility are ignored, so hidden content is drawn
@@ -166,10 +167,11 @@ func rasterise(data []byte, size int) (image.Image, error) {
 	size = max(size, 0)
 	data = currentColor.ReplaceAllLiteral(data, []byte("#000000"))
 	data = singleScales.ReplaceAll(roundRects(data), []byte("scale($1 $1)"))
-	icon, err := oksvg.ReadIconStream(bytes.NewReader(data))
+	icon, err := oksvg.ReadIconStream(bytes.NewReader(markFillRules(data)))
 	if err != nil {
 		return nil, err
 	}
+	applyFillRules(icon)
 	vb := icon.ViewBox
 	if vb.W <= 0 || vb.H <= 0 {
 		return nil, errors.New("svg has no size")
@@ -186,7 +188,7 @@ func rasterise(data []byte, size int) (image.Image, error) {
 	icon.Transform = t
 
 	img := image.NewRGBA(image.Rect(0, 0, size, size))
-	icon.Draw(rasterx.NewDasher(size, size, rasterx.NewScannerGV(size, size, img, img.Bounds())), 1)
+	icon.Draw(rasterx.NewDasher(size, size, newFillScanner(size, size, img)), 1)
 	return img, nil
 }
 
