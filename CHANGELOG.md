@@ -4,6 +4,7 @@
 
 - Add `gio.ParseColor`, `gio.RGB` and `gio.WithAlpha` colour helpers
 - Add `oidc.WithPocketID` for getting client-credentials tokens from Pocket ID
+- Add `temporal.KeepWorkerRunning` for replacing a worker with a new one whenever it stops itself
 - Add `postgres` package for applying embedded migrations, connecting a pinged pgx pool, and detecting unique violations
 
 ## v0.0.5 - 2026-11-29

@@ -1,5 +1,5 @@
 // Package temporal builds options for connecting to a Temporal frontend, and
-// runs workers.
+// runs workers, optionally replacing any that stop before they're told to.
 package temporal
 
 import (
