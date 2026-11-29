@@ -1,13 +1,8 @@
 # Changelog
 
-## Unreleased
-
-### Security hardening
+## v0.0.6 - 2026-11-29
 
 - Limit how often callers without a valid token can make `oidc` token verification contact the provider
-
-### Other changes
-
 - Add `gio.ParseColor`, `gio.RGB` and `gio.WithAlpha` colour helpers
 - Add `gio.Icons` for cached, optionally tinted SVG icon sets, and `gio.RasteriseSVG` for single SVGs, with stroke widths scaled to the drawn size
 - Add `gio.Modal` for overlaying a panel on a scrim that blocks presses and scrolls beneath it
