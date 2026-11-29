@@ -307,6 +307,34 @@ func TestClientCredentials_WithTrimmedResources(t *testing.T) {
 	assert.Equal(t, "token-2-for-https://api.example", token.AccessToken, "trimmed and untrimmed should share a token")
 }
 
+func TestClientCredentials_WithPocketID(t *testing.T) {
+	issuer := newFakeIssuer(t)
+
+	token, err := newClient(t, issuer.URL, WithPocketID()).Token(context.Background(), "https://api.example/")
+	require.NoError(t, err)
+	assert.Equal(t, "token-1-for-https://api.example", token.AccessToken)
+
+	issuer.set(
+		func(f *fakeIssuer) {
+			f.headerOnly = true
+			f.tokenRequests = nil
+		},
+	)
+	_, err = newClient(t, issuer.URL, WithPocketID()).Token(context.Background(), "https://api.example/")
+	var retrieveErr *oauth2.RetrieveError
+	require.ErrorAs(t, err, &retrieveErr)
+	assert.Equal(t, "invalid_target", retrieveErr.ErrorCode, "a refusal should not be retried with body auth")
+
+	_, requests := issuer.counts()
+	assert.Equal(
+		t,
+		[]tokenRequest{
+			{resource: "https://api.example", headerAuth: true},
+		},
+		requests,
+	)
+}
+
 func TestClientCredentials_TokenFunc(t *testing.T) {
 	c := newClient(t, newFakeIssuer(t).URL)
 	tokenFunc := c.TokenFunc("https://api.example")

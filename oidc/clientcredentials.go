@@ -47,6 +47,23 @@ type ClientCredentials struct {
 // ClientCredentialsOption configures a ClientCredentials.
 type ClientCredentialsOption func(*ClientCredentials)
 
+// WithPocketID sets up token requests the way Pocket ID needs them, as
+// [WithHeaderAuth] and [WithTrimmedResources] together.
+//
+// Pocket ID takes the client's credentials in either the Authorization header
+// or the body, but when the style is left to be detected, any refusal is
+// retried with them in the body and that attempt's error is reported: an API
+// the client isn't granted shows up as invalid_client rather than
+// invalid_target. Pocket ID
+// also strips trailing slashes from the identifiers of the APIs it registers,
+// so a resource given with one would name an API that doesn't exist.
+func WithPocketID() ClientCredentialsOption {
+	return func(c *ClientCredentials) {
+		WithHeaderAuth()(c)
+		WithTrimmedResources()(c)
+	}
+}
+
 // WithHTTPClient sets the client used for discovery and token requests. It
 // should have a timeout, as a token request blocks every other request for the
 // same resource. The default client times out after 30 seconds.
