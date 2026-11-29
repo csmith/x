@@ -1,6 +1,8 @@
 package irc
 
 import (
+	"math"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -334,5 +336,70 @@ func TestFlatten(t *testing.T) {
 				assert.Equal(t, tt.want, Flatten(tt.text))
 			},
 		)
+	}
+}
+
+func TestParseFormatting_withPalette(t *testing.T) {
+	tests := []struct {
+		name string
+		opts []Option
+		want []Span
+	}{
+		{
+			"standard by default",
+			nil,
+			[]Span{
+				{Foreground: "#0000fc", Background: "#00007f", Text: "a"},
+				{Foreground: "#ff8000", Background: "#000000", Text: "b"},
+			},
+		},
+		{
+			"light",
+			[]Option{WithPalette(LightPalette)},
+			[]Span{
+				{Foreground: "#6394ff", Background: "#578bff", Text: "a"},
+				{Foreground: "#ff8000", Background: "#000000", Text: "b"},
+			},
+		},
+		{
+			"custom",
+			[]Option{
+				WithPalette(Palette{12: "#123456"}),
+			},
+			[]Span{
+				{Foreground: "#123456", Text: "a"},
+				{Foreground: "#ff8000", Background: "#000000", Text: "b"},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(
+			tt.name,
+			func(t *testing.T) {
+				assert.Equal(t, tt.want, ParseFormatting("\x0312,02a\x04FF8000,000000b", tt.opts...))
+			},
+		)
+	}
+}
+
+func TestLightPalette_contrast(t *testing.T) {
+	luminance := func(hex string) float64 {
+		v, err := strconv.ParseUint(hex[1:], 16, 32)
+		if err != nil {
+			t.Fatalf("bad colour %q: %v", hex, err)
+		}
+		channel := func(c uint64) float64 {
+			f := float64(c) / 255
+			if f <= 0.04045 {
+				return f / 12.92
+			}
+			return math.Pow((f+0.055)/1.055, 2.4)
+		}
+		return 0.2126*channel(v>>16) + 0.7152*channel(v>>8&0xff) + 0.0722*channel(v&0xff)
+	}
+	background := luminance("#1e1e1e")
+	for i, c := range LightPalette {
+		ratio := (luminance(c) + 0.05) / (background + 0.05)
+		assert.GreaterOrEqual(t, ratio, 4.5, "colour %d (%s)", i, c)
 	}
 }

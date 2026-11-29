@@ -34,10 +34,30 @@ type Span struct {
 	Text string
 }
 
+// Option configures ParseFormatting.
+type Option func(*options)
+
+type options struct {
+	palette Palette
+}
+
+// WithPalette resolves numbered colours through p instead of StandardPalette.
+// Hex colours are unaffected.
+func WithPalette(p Palette) Option {
+	return func(o *options) {
+		o.palette = p
+	}
+}
+
 // ParseFormatting splits text into spans at its formatting codes, leaving the
 // codes out. Adjacent runs with the same style are merged, so text without
-// codes is a single unstyled span. Empty text gives no spans.
-func ParseFormatting(text string) []Span {
+// codes is a single unstyled span. Empty text gives no spans. Numbered colours
+// come from StandardPalette unless WithPalette is given.
+func ParseFormatting(text string, opts ...Option) []Span {
+	o := options{palette: StandardPalette}
+	for _, opt := range opts {
+		opt(&o)
+	}
 	var (
 		spans []Span
 		style Style
@@ -81,9 +101,9 @@ func ParseFormatting(text string) []Span {
 				style.Foreground, style.Background = "", ""
 				continue
 			}
-			style.Foreground = colour(code[0], fg)
+			style.Foreground = colour(&o.palette, code[0], fg)
 			if hasBG {
-				style.Background = colour(code[0], bg)
+				style.Background = colour(&o.palette, code[0], bg)
 			}
 		}
 	}
@@ -184,7 +204,7 @@ func codeLen[T string | []byte](s T) int {
 	return n
 }
 
-func colour(code byte, value string) string {
+func colour(palette *Palette, code byte, value string) string {
 	if code == codeHexColour {
 		return "#" + strings.ToLower(value)
 	}
@@ -208,9 +228,13 @@ func isHexDigit(c byte) bool {
 	return isDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
 
-// palette maps colour numbers to RGB: mIRC's defaults for 0 to 15, then the
-// extended colours.
-var palette = [...]string{
+// Palette maps colour numbers 0 to 98 to lowercase CSS hex colours. Number 99
+// is the client's default colour, so it has no entry.
+type Palette [99]string
+
+// StandardPalette is mIRC's: its defaults for 0 to 15, then the extended
+// colours. It is what ParseFormatting uses unless told otherwise.
+var StandardPalette = Palette{
 	"#ffffff", "#000000", "#00007f", "#009300", "#ff0000", "#7f0000", "#9c009c", "#fc7f00",
 	"#ffff00", "#00fc00", "#009393", "#00ffff", "#0000fc", "#ff00ff", "#7f7f7f", "#d2d2d2",
 	"#470000", "#472100", "#474700", "#324700", "#004700", "#00472c", "#004747", "#002747",
@@ -223,5 +247,26 @@ var palette = [...]string{
 	"#5959ff", "#c459ff", "#ff66ff", "#ff59bc", "#ff9c9c", "#ffd39c", "#ffff9c", "#e2ff9c",
 	"#9cff9c", "#9cffdb", "#9cffff", "#9cd3ff", "#9c9cff", "#dc9cff", "#ff9cff", "#ff94d3",
 	"#000000", "#131313", "#282828", "#363636", "#4d4d4d", "#656565", "#818181", "#9f9f9f",
+	"#bcbcbc", "#e2e2e2", "#ffffff",
+}
+
+// LightPalette is StandardPalette lifted for dark backgrounds. Colours darker
+// than OKLab lightness 0.72 are raised into the range 0.62 to 0.72, keeping
+// their hue, their order, and as much chroma as fits; lighter colours are
+// unchanged. Every colour has a contrast ratio of at least 4.5:1 against
+// #1e1e1e.
+var LightPalette = Palette{
+	"#ffffff", "#868686", "#578bff", "#44bb3e", "#ff6a59", "#e56c5c", "#e05bde", "#fc7f00",
+	"#ffff00", "#00fc00", "#3eb3b3", "#00ffff", "#6394ff", "#ff36fe", "#9f9f9f", "#d2d2d2",
+	"#c7786c", "#b58767", "#999b5d", "#87a060", "#68a763", "#68a484", "#66a1a1", "#6e95bc",
+	"#678bd9", "#a57bc7", "#bc74b9", "#c37498", "#df6e5f", "#c78757", "#a2a344", "#84ab4a",
+	"#55b34f", "#54b081", "#52acac", "#629ad4", "#588afa", "#af74e2", "#d068cd", "#da6a9d",
+	"#fe5d4c", "#dd873a", "#b5b500", "#80b90d", "#27c323", "#22c07b", "#17bbba", "#4e9ef5",
+	"#5d8fff", "#ba6cff", "#ea51e8", "#f756a2", "#ff6a59", "#ff8c00", "#ffff00", "#b2ff00",
+	"#00ff00", "#00ffa0", "#00ffff", "#53a4ff", "#6494ff", "#bc77fe", "#ff36fe", "#ff5da8",
+	"#ff6e6a", "#ffb459", "#ffff71", "#cfff60", "#6fff6f", "#65ffc9", "#6dffff", "#59b4ff",
+	"#8493ff", "#cb75ff", "#ff66ff", "#ff5ebd", "#ff9c9c", "#ffd39c", "#ffff9c", "#e2ff9c",
+	"#9cff9c", "#9cffdb", "#9cffff", "#9cd3ff", "#9c9cff", "#dc9cff", "#ff9cff", "#ff94d3",
+	"#868686", "#8e8e8e", "#929292", "#949494", "#989898", "#9b9b9b", "#9f9f9f", "#a4a4a4",
 	"#bcbcbc", "#e2e2e2", "#ffffff",
 }

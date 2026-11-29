@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add `irc.LightPalette` for numbered colours that stay readable on dark backgrounds, chosen with `irc.ParseFormatting(text, irc.WithPalette(irc.LightPalette))`
+
 ## v0.0.4 - 2026-11-27
 
 - Add `temporal.RunWorker` for running a worker until its context is done or it stops itself
