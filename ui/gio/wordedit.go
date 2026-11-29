@@ -1,5 +1,5 @@
-// Package gio fills gaps in Gio's widgets, such as Ctrl-modified word motion
-// for editors and modal overlays, and holds helpers Gio apps share.
+// Package gio fills gaps in Gio's widgets and holds helpers Gio apps share,
+// such as Ctrl-modified word motion for editors, modal overlays and SVG icons.
 package gio
 
 import (

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <g stroke="#000" stroke-width="4" stroke-dasharray="10 10">
+    <path d="M0 25H100"/>
+    <path d="M0 75H100"/>
+  </g>
+</svg>
