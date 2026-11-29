@@ -5,8 +5,10 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,11 +17,23 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const testAudience = "https://service.example"
+const (
+	testAudience  = "https://service.example"
+	discoveryPath = "/.well-known/openid-configuration"
+	keysPath      = "/jwks"
+)
 
 var testNow = time.Date(2026, 11, 8, 14, 0, 0, 0, time.UTC)
 
 func newVerifier(t *testing.T, p *oidctest.Provider) *BearerVerifier {
+	t.Helper()
+	v, _ := newVerifierWithClock(t, p)
+	return v
+}
+
+// newVerifierWithClock also returns the clock the verifier's backoffs are
+// timed by.
+func newVerifierWithClock(t *testing.T, p *oidctest.Provider) (*BearerVerifier, *testClock) {
 	t.Helper()
 	v, err := NewBearerVerifier(
 		BearerConfig{
@@ -32,7 +46,26 @@ func newVerifier(t *testing.T, p *oidctest.Provider) *BearerVerifier {
 		},
 	)
 	require.NoError(t, err)
-	return v
+	clock := &testClock{now: testNow}
+	v.clock = clock.Now
+	return v, clock
+}
+
+type testClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *testClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *testClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
 }
 
 func serve(t *testing.T, v *BearerVerifier, header string) *httptest.ResponseRecorder {
@@ -204,21 +237,107 @@ func TestBearerVerifier_Verify_exposesClaims(t *testing.T) {
 	assert.Equal(t, "x", claims.Role)
 }
 
-func TestBearerVerifier_Require_providerDownIsRetried(t *testing.T) {
+func TestBearerVerifier_Require_providerDownIsRetriedAfterBackoff(t *testing.T) {
 	p := oidctest.New(t, testNow)
-	v := newVerifier(t, p)
+	v, clock := newVerifierWithClock(t, p)
 	header := "Bearer " + p.AccessToken(testAudience, testNow, nil)
 
 	p.SetDown(true)
-	assert.Equal(t, http.StatusBadGateway, serve(t, v, header).Code)
+	for range 20 {
+		assert.Equal(t, http.StatusBadGateway, serve(t, v, header).Code)
+	}
+	assert.Equal(t, 1, p.Requests(discoveryPath))
 
 	p.SetDown(false)
+	clock.Advance(failureBackoff - time.Second)
+	assert.Equal(t, http.StatusBadGateway, serve(t, v, header).Code)
+	assert.Equal(t, 1, p.Requests(discoveryPath))
+
+	clock.Advance(time.Second)
 	assert.Equal(t, http.StatusOK, serve(t, v, header).Code)
+	assert.Equal(t, 2, p.Requests(discoveryPath))
 }
 
-func TestBearerVerifier_Require_keysDownIsUnavailableAndRetried(t *testing.T) {
+func TestBearerVerifier_Verify_failedDiscoveryDoesNotWaitForARetry(t *testing.T) {
+	p := oidctest.New(t, testNow)
+	v, clock := newVerifierWithClock(t, p)
+	raw := p.AccessToken(testAudience, testNow, nil)
+	p.SetDown(true)
+	_, err := v.Verify(t.Context(), raw)
+	require.ErrorIs(t, err, ErrBearerUnavailable)
+	clock.Advance(failureBackoff)
+
+	// As if a retry were under way and stuck on a slow provider.
+	v.discovering.Lock()
+	defer v.discovering.Unlock()
+	_, err = v.Verify(t.Context(), raw)
+
+	require.ErrorIs(t, err, ErrBearerUnavailable)
+	assert.Equal(t, 1, p.Requests(discoveryPath))
+}
+
+func TestBearerVerifier_Verify_badSignatureForACachedKeyIsNotFetched(t *testing.T) {
 	p := oidctest.New(t, testNow)
 	v := newVerifier(t, p)
+	_, err := v.Verify(t.Context(), p.AccessToken(testAudience, testNow, nil))
+	require.NoError(t, err)
+	other, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+
+	for range 20 {
+		_, err := v.Verify(t.Context(), p.SignWithKeyID(other, p.KeyID, "at+jwt", accessClaims(p)))
+		require.Error(t, err)
+		require.NotErrorIs(t, err, ErrBearerUnavailable)
+	}
+	assert.Equal(t, 1, p.Requests(keysPath))
+}
+
+func TestBearerVerifier_Verify_unknownKeysAreFetchedAtMostOnceAMinute(t *testing.T) {
+	p := oidctest.New(t, testNow)
+	v, clock := newVerifierWithClock(t, p)
+	_, err := v.Verify(t.Context(), p.AccessToken(testAudience, testNow, nil))
+	require.NoError(t, err)
+	other, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	unknown := func() {
+		t.Helper()
+		for i := range 10 {
+			_, err := v.Verify(
+				t.Context(),
+				p.SignWithKeyID(other, fmt.Sprint("unknown-", i), "at+jwt", accessClaims(p)),
+			)
+			require.Error(t, err)
+			require.NotErrorIs(t, err, ErrBearerUnavailable)
+			_, err = v.Verify(t.Context(), p.Sign(other, "at+jwt", accessClaims(p)))
+			require.Error(t, err)
+		}
+	}
+
+	unknown()
+	assert.Equal(t, 1, p.Requests(keysPath), "within a minute of the first fetch")
+
+	clock.Advance(keyRefetchInterval)
+	unknown()
+	assert.Equal(t, 2, p.Requests(keysPath))
+}
+
+func TestBearerVerifier_Verify_picksUpARotatedKey(t *testing.T) {
+	p := oidctest.New(t, testNow)
+	v, clock := newVerifierWithClock(t, p)
+	_, err := v.Verify(t.Context(), p.AccessToken(testAudience, testNow, nil))
+	require.NoError(t, err)
+
+	clock.Advance(keyRefetchInterval)
+	p.Rotate()
+	_, err = v.Verify(t.Context(), p.AccessToken(testAudience, testNow, nil))
+
+	require.NoError(t, err)
+	assert.Equal(t, 2, p.Requests(keysPath))
+}
+
+func TestBearerVerifier_Require_keysDownIsUnavailableAndRetriedAfterBackoff(t *testing.T) {
+	p := oidctest.New(t, testNow)
+	v, clock := newVerifierWithClock(t, p)
 	header := "Bearer " + p.AccessToken(testAudience, testNow, nil)
 
 	p.SetKeysDown(true)
@@ -227,7 +346,12 @@ func TestBearerVerifier_Require_keysDownIsUnavailableAndRetried(t *testing.T) {
 	assert.Equal(t, http.StatusBadGateway, serve(t, v, header).Code)
 
 	p.SetKeysDown(false)
+	assert.Equal(t, http.StatusBadGateway, serve(t, v, header).Code, "within the backoff")
+	assert.Equal(t, 1, p.Requests(keysPath))
+
+	clock.Advance(failureBackoff)
 	assert.Equal(t, http.StatusOK, serve(t, v, header).Code)
+	assert.Equal(t, 2, p.Requests(keysPath))
 }
 
 func TestBearerVerifier_Verify_unknownKeyIsNotUnavailable(t *testing.T) {
@@ -276,4 +400,13 @@ func TestBearerVerifier_Verify_audienceFuncFailureIsUnavailable(t *testing.T) {
 
 	_, err = v.Verify(t.Context(), raw)
 	assert.NoError(t, err)
+}
+
+func accessClaims(p *oidctest.Provider) map[string]any {
+	return map[string]any{
+		"iss": p.Issuer(),
+		"sub": "service-caller",
+		"aud": testAudience,
+		"exp": testNow.Add(time.Hour).Unix(),
+	}
 }

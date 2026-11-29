@@ -114,6 +114,9 @@ type BrowserLogin struct {
 	bearer         *BearerVerifier
 	crossOrigin    *http.CrossOriginProtection
 	now            func() time.Time
+	// clock times the signing key fetch backoff, apart from now, which tests
+	// fix.
+	clock func() time.Time
 
 	mu        sync.Mutex
 	discovery *discovery
@@ -173,6 +176,7 @@ func NewBrowserLogin(cfg BrowserLoginConfig) (*BrowserLogin, error) {
 		withSubject:    cfg.WithSubject,
 		crossOrigin:    http.NewCrossOriginProtection(),
 		now:            time.Now,
+		clock:          time.Now,
 	}
 	if l.expiry == nil {
 		london, err := time.LoadLocation("Europe/London")
@@ -420,7 +424,7 @@ func (l *BrowserLogin) discover(ctx context.Context) (*discovery, error) {
 	if err != nil {
 		return nil, fmt.Errorf("discover OIDC provider: %w", err)
 	}
-	id, err := newTokenVerifier(provider, l.issuer, oidc.Config{ClientID: l.clientID, Now: l.now})
+	id, err := newTokenVerifier(provider, l.issuer, oidc.Config{ClientID: l.clientID, Now: l.now}, l.clock)
 	if err != nil {
 		return nil, err
 	}

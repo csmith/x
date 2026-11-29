@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
+	"github.com/go-jose/go-jose/v4"
 )
 
 // ErrBearerUnavailable is wrapped by errors from Verify when the provider could
@@ -41,19 +43,40 @@ type BearerConfig struct {
 // "Authorization: Bearer <token>".
 //
 // The provider is discovered on first use rather than at construction, so a
-// service still starts while its provider is down, and a failed discovery is
-// tried again on the next request. Signing keys are cached, and fetched again
-// when a token is signed with a key not yet seen, so tokens are otherwise
-// checked without contacting the provider.
+// service still starts while its provider is down. A failed discovery is tried
+// again once ten seconds have passed; until then, and while that retry is
+// under way, requests fail at once with the same error. Signing keys are
+// cached, and fetched again only for a token naming a key ID that isn't
+// cached, or naming none and verified by no cached key, at most once a minute,
+// or ten seconds after a failed fetch. Callers
+// without a valid token can't make the verifier contact the provider any more
+// often than that, and a provider's rotated key, which comes with a new key
+// ID, is still picked up.
 type BearerVerifier struct {
 	issuer      string
 	audience    func(context.Context) (string, error)
 	withSubject func(context.Context, string) context.Context
 	now         func() time.Time
+	// clock times the backoffs, apart from now, which tests fix.
+	clock func() time.Time
 
-	mu       sync.Mutex
-	verifier *tokenVerifier
+	// discovering is held while the provider is being discovered.
+	discovering sync.Mutex
+
+	mu          sync.Mutex
+	verifier    *tokenVerifier
+	discoverErr error
+	failedAt    time.Time
 }
+
+const (
+	// keyRefetchInterval is the least time between fetches of the provider's
+	// signing keys.
+	keyRefetchInterval = time.Minute
+	// failureBackoff is how long a failed discovery or key fetch is reported
+	// again rather than retried.
+	failureBackoff = 10 * time.Second
+)
 
 // NewBearerVerifier checks cfg and returns a BearerVerifier for it. The
 // provider is not contacted until the first token is verified.
@@ -69,6 +92,7 @@ func NewBearerVerifier(cfg BearerConfig) (*BearerVerifier, error) {
 		audience:    cfg.AudienceFunc,
 		withSubject: cfg.WithSubject,
 		now:         cfg.Now,
+		clock:       time.Now,
 	}
 	if cfg.Audience != "" {
 		v.audience = func(context.Context) (string, error) { return cfg.Audience, nil }
@@ -163,24 +187,65 @@ func (v *BearerVerifier) Verify(ctx context.Context, raw string) (*AccessToken, 
 }
 
 func (v *BearerVerifier) discover(ctx context.Context) (*tokenVerifier, error) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.verifier != nil {
-		return v.verifier, nil
+	verifier, done, err := v.discovered()
+	if done {
+		return verifier, err
 	}
+	// Callers that already have an error to give don't wait for a retry.
+	if v.lastDiscoverErr() != nil {
+		if !v.discovering.TryLock() {
+			return nil, v.lastDiscoverErr()
+		}
+	} else {
+		v.discovering.Lock()
+	}
+	defer v.discovering.Unlock()
+	if verifier, done, err := v.discovered(); done {
+		return verifier, err
+	}
+
 	audience, err := v.audience(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("work out token audience: %w", err)
 	}
+	verifier, err = v.discoverProvider(ctx, audience)
+
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if err != nil {
+		v.discoverErr, v.failedAt = err, v.clock()
+		return nil, err
+	}
+	v.verifier, v.discoverErr = verifier, nil
+	return verifier, nil
+}
+
+// discovered returns the verifier from an earlier discovery, or the error from
+// one that failed within failureBackoff, and whether there was either.
+func (v *BearerVerifier) discovered() (*tokenVerifier, bool, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.verifier != nil {
+		return v.verifier, true, nil
+	}
+	if v.discoverErr != nil && v.clock().Sub(v.failedAt) < failureBackoff {
+		return nil, true, v.discoverErr
+	}
+	return nil, false, nil
+}
+
+func (v *BearerVerifier) lastDiscoverErr() error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.discoverErr
+}
+
+func (v *BearerVerifier) discoverProvider(ctx context.Context, audience string) (*tokenVerifier, error) {
 	provider, err := oidc.NewProvider(providerContext(ctx), v.issuer)
 	if err != nil {
 		return nil, fmt.Errorf("discover OIDC provider: %w", err)
 	}
-	v.verifier, err = newTokenVerifier(provider, v.issuer, oidc.Config{ClientID: audience, Now: v.now})
-	if err != nil {
-		return nil, err
-	}
-	return v.verifier, nil
+	return newTokenVerifier(provider, v.issuer, oidc.Config{ClientID: audience, Now: v.now}, v.clock)
 }
 
 // providerContext gives go-oidc's requests a timeout, since discovery holds a
@@ -199,7 +264,12 @@ type tokenVerifier struct {
 	verifier *oidc.IDTokenVerifier
 }
 
-func newTokenVerifier(provider *oidc.Provider, issuer string, config oidc.Config) (*tokenVerifier, error) {
+func newTokenVerifier(
+	provider *oidc.Provider,
+	issuer string,
+	config oidc.Config,
+	clock func() time.Time,
+) (*tokenVerifier, error) {
 	var metadata struct {
 		KeysURL    string   `json:"jwks_uri"`
 		Algorithms []string `json:"id_token_signing_alg_values_supported"`
@@ -209,11 +279,7 @@ func newTokenVerifier(provider *oidc.Provider, issuer string, config oidc.Config
 	}
 	config.SupportedSigningAlgs = metadata.Algorithms
 	return &tokenVerifier{
-		verifier: oidc.NewVerifier(
-			issuer,
-			reportingKeySet{oidc.NewRemoteKeySet(providerContext(context.Background()), metadata.KeysURL)},
-			&config,
-		),
+		verifier: oidc.NewVerifier(issuer, &keySet{url: metadata.KeysURL, clock: clock}, &config),
 	}, nil
 }
 
@@ -228,24 +294,133 @@ func (v *tokenVerifier) Verify(ctx context.Context, raw string) (*oidc.IDToken, 
 
 type keyFetchErrorKey struct{}
 
-// reportingKeySet records a failure to fetch the provider's signing keys in
-// the *error under keyFetchErrorKey in the context. go-oidc's verifier turns
-// every signature error into the same string, so a fetch failure can't be
-// told apart from a bad signature from the error Verify returns.
-type reportingKeySet struct {
-	keys *oidc.RemoteKeySet
+// keySet caches the provider's signing keys, fetching them again only for a
+// token whose key ID isn't cached, and no more often than keyRefetchInterval,
+// or failureBackoff after a failed fetch. go-oidc's RemoteKeySet fetches again
+// for any token no cached key verifies, which lets anyone make it contact the
+// provider at will.
+//
+// A failure to fetch the keys is recorded in the *error under keyFetchErrorKey
+// in the context, as go-oidc's verifier turns every signature error into the
+// same string, so it couldn't otherwise be told apart from a bad signature.
+type keySet struct {
+	url   string
+	clock func() time.Time
+
+	// fetching is held while the keys are being fetched.
+	fetching sync.Mutex
+
+	mu        sync.Mutex
+	keys      []jose.JSONWebKey
+	fetchedAt time.Time
+	fetchErr  error
 }
 
-func (k reportingKeySet) VerifySignature(ctx context.Context, jwt string) ([]byte, error) {
-	payload, err := k.keys.VerifySignature(ctx, jwt)
-	// A failed fetch is the only error the remote key set returns with a
-	// wrapped cause; a signature no key matches is a plain error.
-	if err != nil && errors.Unwrap(err) != nil {
-		if fetchErr, ok := ctx.Value(keyFetchErrorKey{}).(*error); ok {
-			*fetchErr = err
+func (k *keySet) VerifySignature(ctx context.Context, raw string) ([]byte, error) {
+	jws, err := jose.ParseSignedCompact(raw, signingAlgorithms)
+	if err != nil {
+		return nil, fmt.Errorf("parse token: %w", err)
+	}
+	keyID := jws.Signatures[0].Header.KeyID
+	keys, fetchedAt, _ := k.cached()
+	if payload, known := verifyWith(jws, keys, keyID); payload != nil || known {
+		return payload, signatureErr(payload)
+	}
+
+	k.fetching.Lock()
+	defer k.fetching.Unlock()
+	keys, latest, fetchErr := k.cached()
+	wait := keyRefetchInterval
+	if fetchErr != nil {
+		wait = failureBackoff
+	}
+	if latest.Equal(fetchedAt) && (latest.IsZero() || k.clock().Sub(latest) >= wait) {
+		keys, fetchErr = k.fetch(ctx)
+	}
+	if payload, _ := verifyWith(jws, keys, keyID); payload != nil {
+		return payload, nil
+	}
+	if fetchErr != nil {
+		if report, ok := ctx.Value(keyFetchErrorKey{}).(*error); ok {
+			*report = fetchErr
+		}
+		return nil, fetchErr
+	}
+	return nil, signatureErr(nil)
+}
+
+// signingAlgorithms are those go-oidc supports. Its verifier has already
+// checked the token's algorithm against the provider's.
+var signingAlgorithms = []jose.SignatureAlgorithm{
+	jose.RS256, jose.RS384, jose.RS512,
+	jose.ES256, jose.ES384, jose.ES512,
+	jose.PS256, jose.PS384, jose.PS512,
+	jose.EdDSA,
+}
+
+func (k *keySet) cached() ([]jose.JSONWebKey, time.Time, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.keys, k.fetchedAt, k.fetchErr
+}
+
+// fetch fetches the keys and caches them, returning the cached keys and the
+// fetch's error. The keys cached before are kept if the fetch fails.
+func (k *keySet) fetch(ctx context.Context) ([]jose.JSONWebKey, error) {
+	keys, err := fetchKeys(context.WithoutCancel(ctx), k.url)
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.fetchedAt, k.fetchErr = k.clock(), err
+	if err == nil {
+		k.keys = keys
+	}
+	return k.keys, err
+}
+
+func fetchKeys(ctx context.Context, url string) ([]jose.JSONWebKey, error) {
+	ctx, cancel := context.WithTimeout(ctx, defaultTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, fmt.Errorf("fetch signing keys: %w", err)
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("fetch signing keys: %w", err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("fetch signing keys: %s", res.Status)
+	}
+	var set jose.JSONWebKeySet
+	if err := json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&set); err != nil {
+		return nil, fmt.Errorf("decode signing keys: %w", err)
+	}
+	return set.Keys, nil
+}
+
+// verifyWith returns jws's payload if one of keys verifies it, and whether
+// keys has any for keyID. A token without a key ID is tried against every
+// key, and its key is never known.
+func verifyWith(jws *jose.JSONWebSignature, keys []jose.JSONWebKey, keyID string) ([]byte, bool) {
+	known := false
+	for _, key := range keys {
+		if keyID != "" && key.KeyID != keyID {
+			continue
+		}
+		known = keyID != ""
+		if payload, err := jws.Verify(key); err == nil {
+			return payload, known
 		}
 	}
-	return payload, err
+	return nil, known
+}
+
+func signatureErr(payload []byte) error {
+	if payload != nil {
+		return nil
+	}
+	return errors.New("no signing key verifies the token")
 }
 
 // checkType requires the RFC 9068 type in the JWT header, in either of the

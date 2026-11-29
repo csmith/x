@@ -27,6 +27,7 @@ type loginHarness struct {
 	login    *BrowserLogin
 	handler  http.Handler
 	now      time.Time
+	clock    *testClock
 	cookies  map[string]*http.Cookie
 	token    string
 	header   http.Header
@@ -60,10 +61,15 @@ func newLoginHarness(t *testing.T, change func(*BrowserLoginConfig)) *loginHarne
 		provider: p,
 		login:    l,
 		now:      now,
+		clock:    &testClock{now: now},
 		cookies:  map[string]*http.Cookie{},
 		header:   http.Header{},
 	}
 	l.now = func() time.Time { return h.now }
+	l.clock = h.clock.Now
+	if l.bearer != nil {
+		l.bearer.clock = h.clock.Now
+	}
 	h.handler = l.Wrap(
 		http.HandlerFunc(
 			func(w http.ResponseWriter, r *http.Request) {
@@ -435,6 +441,7 @@ func TestBrowserLogin_providerDownIsRetried(t *testing.T) {
 	assert.Equal(t, http.StatusBadGateway, h.do(http.MethodGet, "/api/things").Code)
 
 	h.provider.SetDown(false)
+	h.clock.Advance(failureBackoff)
 	assert.Equal(t, http.StatusOK, h.do(http.MethodGet, "/api/things").Code)
 	assert.Equal(t, http.StatusFound, h.do(http.MethodGet, "/").Code)
 }
@@ -447,6 +454,7 @@ func TestBrowserLogin_keysDownIsUnavailable(t *testing.T) {
 	assert.NotContains(t, h.cookies, sessionCookie)
 
 	h.provider.SetKeysDown(false)
+	h.clock.Advance(failureBackoff)
 	rec := h.logIn()
 	require.Equal(t, http.StatusFound, rec.Code)
 	assert.Contains(t, h.cookies, sessionCookie)

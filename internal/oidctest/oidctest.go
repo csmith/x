@@ -36,8 +36,11 @@ type Provider struct {
 	server *httptest.Server
 	// Key signs every token the provider issues.
 	Key *rsa.PrivateKey
+	// KeyID is the key ID Key is published and signs under.
+	KeyID string
 
 	mu        sync.Mutex
+	requests  map[string]int
 	now       time.Time
 	down      bool
 	keysDown  bool
@@ -51,13 +54,28 @@ func New(t *testing.T, now time.Time) *Provider {
 	t.Helper()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
-	p := &Provider{t: t, Key: key, now: now}
+	p := &Provider{
+		t:        t,
+		Key:      key,
+		KeyID:    "key-1",
+		now:      now,
+		requests: map[string]int{},
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /.well-known/openid-configuration", p.serveDiscovery)
 	mux.HandleFunc("GET /jwks", p.serveKeys)
 	mux.HandleFunc("POST /token", p.serveToken)
-	p.server = httptest.NewServer(mux)
+	p.server = httptest.NewServer(
+		http.HandlerFunc(
+			func(w http.ResponseWriter, r *http.Request) {
+				p.mu.Lock()
+				p.requests[r.URL.Path]++
+				p.mu.Unlock()
+				mux.ServeHTTP(w, r)
+			},
+		),
+	)
 	t.Cleanup(p.server.Close)
 	return p
 }
@@ -65,6 +83,25 @@ func New(t *testing.T, now time.Time) *Provider {
 // Issuer is the provider's issuer URL.
 func (p *Provider) Issuer() string {
 	return p.server.URL
+}
+
+// Requests is how many requests the provider has had for path.
+func (p *Provider) Requests(path string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.requests[path]
+}
+
+// Rotate replaces Key with a new key published under a new KeyID, as a
+// provider rotating its signing key does.
+func (p *Provider) Rotate() {
+	p.t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(p.t, err)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.Key = key
+	p.KeyID += "'"
 }
 
 // SetNow changes the clock that tokens are issued against.
@@ -130,11 +167,31 @@ func (p *Provider) AccessToken(audience string, now time.Time, change func(claim
 	return p.Sign(p.Key, "at+jwt", claims)
 }
 
-// Sign makes a JWT of claims with the given type header, signed by key.
+// Sign makes a JWT of claims with the given type header, signed by key. It
+// names the provider's KeyID when key is the provider's Key, and no key ID
+// otherwise.
 func (p *Provider) Sign(key *rsa.PrivateKey, typ jose.ContentType, claims map[string]any) string {
 	p.t.Helper()
+	keyID := ""
+	if key == p.Key {
+		keyID = p.KeyID
+	}
+	return p.SignWithKeyID(key, keyID, typ, claims)
+}
+
+// SignWithKeyID is like Sign, but names keyID whatever the key.
+func (p *Provider) SignWithKeyID(
+	key *rsa.PrivateKey,
+	keyID string,
+	typ jose.ContentType,
+	claims map[string]any,
+) string {
+	p.t.Helper()
 	signer, err := jose.NewSigner(
-		jose.SigningKey{Algorithm: jose.RS256, Key: key},
+		jose.SigningKey{
+			Algorithm: jose.RS256,
+			Key:       jose.JSONWebKey{Key: key, KeyID: keyID},
+		},
 		(&jose.SignerOptions{}).WithType(typ),
 	)
 	require.NoError(p.t, err)
@@ -170,7 +227,7 @@ func (p *Provider) serveDiscovery(w http.ResponseWriter, _ *http.Request) {
 
 func (p *Provider) serveKeys(w http.ResponseWriter, _ *http.Request) {
 	p.mu.Lock()
-	down := p.keysDown
+	down, key, keyID := p.keysDown, p.Key, p.KeyID
 	p.mu.Unlock()
 	if down {
 		http.Error(w, "down", http.StatusServiceUnavailable)
@@ -180,7 +237,7 @@ func (p *Provider) serveKeys(w http.ResponseWriter, _ *http.Request) {
 		w,
 		jose.JSONWebKeySet{
 			Keys: []jose.JSONWebKey{
-				{Key: &p.Key.PublicKey, Algorithm: "RS256", Use: "sig"},
+				{Key: &key.PublicKey, KeyID: keyID, Algorithm: "RS256", Use: "sig"},
 			},
 		},
 	)
