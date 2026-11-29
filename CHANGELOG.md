@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Add `gio.ParseColor`, `gio.RGB` and `gio.WithAlpha` colour helpers
+- Add `gio.Modal` for overlaying a panel on a scrim that blocks presses and scrolls beneath it
 - Add `oidc.WithPocketID` for getting client-credentials tokens from Pocket ID
 - Add `temporal.KeepWorkerRunning` for replacing a worker with a new one whenever it stops itself
 - Add `postgres` package for applying embedded migrations, connecting a pinged pgx pool, and detecting unique violations
