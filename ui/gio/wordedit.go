@@ -1,5 +1,6 @@
 // Package gio fills gaps in Gio's widgets: Ctrl-modified word motion and
-// deletion for editors, and mouse wheel scrolling by whole notches.
+// deletion for editors, mouse wheel scrolling by whole notches, and colours
+// from hex strings and literals.
 package gio
 
 import (

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add `gio.ParseColor`, `gio.RGB` and `gio.WithAlpha` colour helpers
+
 ## v0.0.5 - 2026-11-29
 
 - Add `irc.LightPalette` for numbered colours that stay readable on dark backgrounds, chosen with `irc.ParseFormatting(text, irc.WithPalette(irc.LightPalette))`
