@@ -250,8 +250,7 @@ func (c *ClientCredentials) tokenEndpoint(ctx context.Context) (string, error) {
 }
 
 func (c *ClientCredentials) discover(ctx context.Context) (string, error) {
-	req, err := http.NewRequestWithContext(
-		ctx,
+	req, err := http.NewRequestWithContext(ctx,
 		http.MethodGet,
 		strings.TrimSuffix(c.issuer, "/")+"/.well-known/openid-configuration",
 		nil,

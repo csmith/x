@@ -180,20 +180,17 @@ func (h *listHarness) frame() {
 		Source:      h.router.Source(),
 		Constraints: layout.Exact(image.Pt(50, 50)),
 	}
-	h.wheel.Layout(
-		gtx,
+	h.wheel.Layout(gtx,
 		&h.list,
 		h.itemsPerNotch,
 		func(gtx layout.Context) layout.Dimensions {
-			return h.list.Layout(
-				gtx,
+			return h.list.Layout(gtx,
 				len(h.items),
 				func(gtx layout.Context, i int) layout.Dimensions {
 					if h.items[i].Clicked(gtx) {
 						h.clicked = i
 					}
-					return h.items[i].Layout(
-						gtx,
+					return h.items[i].Layout(gtx,
 						func(gtx layout.Context) layout.Dimensions {
 							return layout.Dimensions{Size: image.Pt(10, 10)}
 						},

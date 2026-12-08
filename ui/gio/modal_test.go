@@ -86,14 +86,14 @@ func (f *modalFixture) frame() bool {
 	switch {
 	case f.closed:
 	case f.stacked:
-		layout.Stack{}.Layout(
-			gtx,
-			layout.Stacked(
-				func(gtx layout.Context) layout.Dimensions {
-					return f.modal.Layout(gtx, panel)
-				},
-			),
-		)
+		layout.Stack{}.
+			Layout(gtx,
+				layout.Stacked(
+					func(gtx layout.Context) layout.Dimensions {
+						return f.modal.Layout(gtx, panel)
+					},
+				),
+			)
 	default:
 		f.modal.Layout(gtx, panel)
 	}

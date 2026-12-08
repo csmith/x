@@ -27,8 +27,7 @@ func TestKeepWorkerRunning_replacesWorkersThatFailOrStop(t *testing.T) {
 	b := &fakeBuilder{workers: workers}
 	waitDone(
 		t,
-		keepRunningAsync(
-			ctx,
+		keepRunningAsync(ctx,
 			b.build,
 			WithRetryInterval(time.Millisecond),
 			WithOnStart(func() {
@@ -64,8 +63,7 @@ func TestKeepWorkerRunning_returnsPromptlyWhenCancelledWhileWaiting(t *testing.T
 		},
 	}
 	logged := &signallingWriter{written: make(chan struct{}, 1)}
-	done := keepRunningAsync(
-		ctx,
+	done := keepRunningAsync(ctx,
 		b.build,
 		WithRetryInterval(time.Hour),
 		WithWorkerLogger(slog.New(slog.NewTextHandler(logged, nil))),
