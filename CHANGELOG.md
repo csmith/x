@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.0.7 - 2026-12-08
 
 - Add `atproto` package for logging in to a PDS with an app password, writing and listing records, uploading blobs and making TIDs
 - Fix `gio.RasteriseSVG` and `gio.Icons` filling `fill-rule="evenodd"` shapes solid
