@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.0.8 - 2026-12-20
 
 - Add `oidc.HasScope` for checking the scopes granted by a verified access token
 - `oidc` bearer verification accepts a bare-origin audience with or without a trailing slash
