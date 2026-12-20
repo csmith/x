@@ -9,6 +9,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -64,7 +66,7 @@ type BearerVerifier struct {
 	discovering sync.Mutex
 
 	mu          sync.Mutex
-	verifier    *tokenVerifier
+	verifier    *audienceVerifier
 	discoverErr error
 	failedAt    time.Time
 }
@@ -128,10 +130,11 @@ func (v *BearerVerifier) Require(next http.Handler) http.Handler {
 				http.Error(w, "Invalid access token", http.StatusUnauthorized)
 				return
 			}
+			ctx := context.WithValue(r.Context(), scopesKey{}, token.scopes())
 			if v.withSubject != nil {
-				r = r.WithContext(v.withSubject(r.Context(), token.Subject))
+				ctx = v.withSubject(ctx, token.Subject)
 			}
-			next.ServeHTTP(w, r)
+			next.ServeHTTP(w, r.WithContext(ctx))
 		},
 	)
 }
@@ -159,26 +162,56 @@ func (t *AccessToken) Claims(v any) error {
 	return t.idToken.Claims(v)
 }
 
+// scopes returns the scopes in the token's space-delimited scope claim, or
+// none if the claim is missing or isn't a string.
+func (t *AccessToken) scopes() []string {
+	var claims struct {
+		Scope any `json:"scope"`
+	}
+	if err := t.Claims(&claims); err != nil {
+		return nil
+	}
+	scope, _ := claims.Scope.(string)
+	return strings.Fields(scope)
+}
+
+type scopesKey struct{}
+
+// HasScope reports whether the request with context ctx was authenticated by
+// an access token granting scope, for handlers behind [BearerVerifier.Require]
+// or the bearer paths of [BrowserLogin]. Only an exact match for one of the
+// token's scopes counts. It is false for a request authenticated by a browser
+// session, or by a token without a valid scope claim.
+func HasScope(ctx context.Context, scope string) bool {
+	scopes, _ := ctx.Value(scopesKey{}).([]string)
+	return scope != "" && slices.Contains(scopes, scope)
+}
+
 // Verify checks raw is an access token from the issuer for the audience. The
 // error wraps ErrBearerUnavailable if the provider could not be discovered or
 // its signing keys could not be fetched.
 //
 // A token is accepted if it is a JWT of type at+jwt, signed by one of the
 // issuer's keys, issued by the issuer, unexpired, and with the configured
-// audience (normally the service's own URL) among its audiences. There are no
-// scopes: any such token is accepted. The type check is what stops an ID
-// token, which is signed by the same keys, standing in for an access token.
+// audience (normally the service's own URL) among its audiences. An audience
+// that is a bare origin matches with or without a trailing slash, as some
+// clients add one. Scopes aren't checked here; see [HasScope]. The type check
+// is what stops an ID token, which is signed by the same keys, standing in for
+// an access token.
 func (v *BearerVerifier) Verify(ctx context.Context, raw string) (*AccessToken, error) {
 	verifier, err := v.discover(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrBearerUnavailable, err)
 	}
-	id, err := verifier.Verify(ctx, raw)
+	id, err := verifier.tokens.Verify(ctx, raw)
 	if errors.Is(err, errKeysUnavailable) {
 		return nil, fmt.Errorf("%w: %w", ErrBearerUnavailable, err)
 	}
 	if err != nil {
 		return nil, err
+	}
+	if !slices.ContainsFunc(id.Audience, func(a string) bool { return audienceMatches(verifier.audience, a) }) {
+		return nil, fmt.Errorf("token audience %q does not include %q", id.Audience, verifier.audience)
 	}
 	if err := checkType(raw); err != nil {
 		return nil, err
@@ -186,7 +219,37 @@ func (v *BearerVerifier) Verify(ctx context.Context, raw string) (*AccessToken, 
 	return &AccessToken{Subject: id.Subject, Expiry: id.Expiry, idToken: id}, nil
 }
 
-func (v *BearerVerifier) discover(ctx context.Context) (*tokenVerifier, error) {
+// audienceVerifier verifies tokens, leaving the audience to be checked
+// against audience.
+type audienceVerifier struct {
+	tokens   *tokenVerifier
+	audience string
+}
+
+// audienceMatches reports whether a token audience of got names want: exactly,
+// or as the same bare origin with or without a trailing slash.
+func audienceMatches(want, got string) bool {
+	if want == got {
+		return true
+	}
+	want, got = strings.TrimSuffix(want, "/"), strings.TrimSuffix(got, "/")
+	return want == got && isOrigin(want)
+}
+
+func isOrigin(s string) bool {
+	u, err := url.Parse(s)
+	return err == nil &&
+		u.Scheme != "" &&
+		u.Host != "" &&
+		u.Opaque == "" &&
+		u.User == nil &&
+		u.Path == "" &&
+		u.RawQuery == "" &&
+		!u.ForceQuery &&
+		u.Fragment == ""
+}
+
+func (v *BearerVerifier) discover(ctx context.Context) (*audienceVerifier, error) {
 	verifier, done, err := v.discovered()
 	if done {
 		return verifier, err
@@ -222,7 +285,7 @@ func (v *BearerVerifier) discover(ctx context.Context) (*tokenVerifier, error) {
 
 // discovered returns the verifier from an earlier discovery, or the error from
 // one that failed within failureBackoff, and whether there was either.
-func (v *BearerVerifier) discovered() (*tokenVerifier, bool, error) {
+func (v *BearerVerifier) discovered() (*audienceVerifier, bool, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.verifier != nil {
@@ -240,12 +303,18 @@ func (v *BearerVerifier) lastDiscoverErr() error {
 	return v.discoverErr
 }
 
-func (v *BearerVerifier) discoverProvider(ctx context.Context, audience string) (*tokenVerifier, error) {
-	provider, err := oidc.NewProvider(providerContext(ctx), v.issuer)
+// discoverProvider ignores ctx's cancellation, so a caller giving up can't
+// leave a failure cached for everyone else.
+func (v *BearerVerifier) discoverProvider(ctx context.Context, audience string) (*audienceVerifier, error) {
+	provider, err := oidc.NewProvider(providerContext(context.WithoutCancel(ctx)), v.issuer)
 	if err != nil {
 		return nil, fmt.Errorf("discover OIDC provider: %w", err)
 	}
-	return newTokenVerifier(provider, v.issuer, oidc.Config{ClientID: audience, Now: v.now}, v.clock)
+	tokens, err := newTokenVerifier(provider, v.issuer, oidc.Config{SkipClientIDCheck: true, Now: v.now}, v.clock)
+	if err != nil {
+		return nil, err
+	}
+	return &audienceVerifier{tokens: tokens, audience: audience}, nil
 }
 
 // providerContext gives go-oidc's requests a timeout, since discovery holds a

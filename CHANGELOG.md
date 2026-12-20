@@ -3,6 +3,9 @@
 ## v0.0.7 - 2026-12-08
 
 - Add `atproto` package for logging in to a PDS with an app password, writing and listing records, uploading blobs and making TIDs
+- Add `oidc.HasScope` for checking the scopes granted by a verified access token
+- `oidc` bearer verification accepts a bare-origin audience with or without a trailing slash
+- Fix a cancelled request making `oidc` bearer verification fail for other callers for ten seconds
 - Fix `gio.RasteriseSVG` and `gio.Icons` filling `fill-rule="evenodd"` shapes solid
 
 ## v0.0.6 - 2026-11-29

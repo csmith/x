@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -613,4 +614,25 @@ func TestLocalPath(t *testing.T) {
 		assert.Equal(t, "/", localPath(p), p)
 	}
 	assert.Equal(t, "/things/1?tab=5", localPath("/things/1?tab=5"))
+}
+
+func TestBrowserLogin_scopesComeOnlyFromBearerTokens(t *testing.T) {
+	h := newLoginHarness(t, func(c *BrowserLoginConfig) { c.BearerAnywhere = true })
+	h.handler = h.login.Wrap(
+		http.HandlerFunc(
+			func(w http.ResponseWriter, r *http.Request) {
+				_, _ = fmt.Fprint(w, HasScope(r.Context(), "workflows:edit"))
+			},
+		),
+	)
+
+	h.logIn()
+	rec := h.do(http.MethodGet, "/things")
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, "false", rec.Body.String(), "a session grants no scopes")
+
+	h.token = h.provider.AccessToken(testBase, h.now, func(c map[string]any) { c["scope"] = "workflows:edit" })
+	rec = h.do(http.MethodGet, "/things")
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, "true", rec.Body.String())
 }

@@ -410,3 +410,118 @@ func accessClaims(p *oidctest.Provider) map[string]any {
 		"exp": testNow.Add(time.Hour).Unix(),
 	}
 }
+
+func TestBearerVerifier_Verify_bareOriginAudienceMatchesWithOrWithoutTrailingSlash(t *testing.T) {
+	tests := []struct {
+		configured, token string
+		ok                bool
+	}{
+		{"https://service.example", "https://service.example/", true},
+		{"https://service.example/", "https://service.example", true},
+		{"https://service.example:8443", "https://service.example:8443/", true},
+		{"https://service.example/api", "https://service.example/api/", false},
+		{"https://service.example/api/", "https://service.example/api", false},
+		{"https://service.example", "https://service.example//", false},
+		{"https://service.example", "https://other.example/", false},
+		{"https://service.example", "https://service.example/?", false},
+	}
+	for _, test := range tests {
+		t.Run(
+			test.configured+" "+test.token,
+			func(t *testing.T) {
+				p := oidctest.New(t, testNow)
+				v, err := NewBearerVerifier(
+					BearerConfig{
+						Issuer:   p.Issuer(),
+						Audience: test.configured,
+						Now:      func() time.Time { return testNow },
+					},
+				)
+				require.NoError(t, err)
+
+				_, err = v.Verify(t.Context(), p.AccessToken(test.token, testNow, nil))
+
+				if test.ok {
+					assert.NoError(t, err)
+				} else {
+					require.Error(t, err)
+					assert.NotErrorIs(t, err, ErrBearerUnavailable)
+				}
+			},
+		)
+	}
+}
+
+func TestBearerVerifier_Verify_cancelledCallerDoesNotCacheADiscoveryFailure(t *testing.T) {
+	p := oidctest.New(t, testNow)
+	v := newVerifier(t, p)
+	raw := p.AccessToken(testAudience, testNow, nil)
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, _ = v.Verify(cancelled, raw)
+	_, err := v.Verify(t.Context(), raw)
+
+	require.NoError(t, err)
+	assert.Equal(t, 1, p.Requests(discoveryPath))
+}
+
+func TestHasScope(t *testing.T) {
+	tests := map[string]struct {
+		scope any
+		want  map[string]bool
+	}{
+		"several scopes": {
+			scope: "workflows:read workflows:edit",
+			want:  map[string]bool{"workflows:read": true, "workflows:edit": true, "workflows": false, "": false},
+		},
+		"extra spaces": {
+			scope: " workflows:edit  other ",
+			want:  map[string]bool{"workflows:edit": true, "other": true, "": false},
+		},
+		"no claim": {
+			want: map[string]bool{"workflows:edit": false},
+		},
+		"not a string": {
+			scope: []string{"workflows:edit"},
+			want:  map[string]bool{"workflows:edit": false},
+		},
+	}
+	for name, test := range tests {
+		t.Run(
+			name,
+			func(t *testing.T) {
+				p := oidctest.New(t, testNow)
+				raw := p.AccessToken(
+					testAudience,
+					testNow,
+					func(c map[string]any) {
+						if test.scope != nil {
+							c["scope"] = test.scope
+						}
+					},
+				)
+				r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/things", nil)
+				r.Header.Set("Authorization", "Bearer "+raw)
+				got := map[string]bool{}
+				rec := httptest.NewRecorder()
+				newVerifier(t, p).Require(
+					http.HandlerFunc(
+						func(_ http.ResponseWriter, r *http.Request) {
+							for scope := range test.want {
+								got[scope] = HasScope(r.Context(), scope)
+							}
+						},
+					),
+				).ServeHTTP(rec, r)
+
+				require.Equal(t, http.StatusOK, rec.Code)
+				assert.Equal(t, test.want, got)
+			},
+		)
+	}
+}
+
+func TestHasScope_falseWithoutAVerifiedToken(t *testing.T) {
+	assert.False(t, HasScope(t.Context(), "workflows:edit"))
+}
